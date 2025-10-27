@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard – Execução (Dias Úteis) · Semanas do mês</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<style>
+  body {font-family: Arial, sans-serif; background:#0f1220; color:#e6eaf2; margin:0; padding:20px;}
+  .container {max-width:1250px; margin:auto;}
+  h1,h2 {color:#74ff6a;}
+  .card {background:#161a2b; border:1px solid #262b3f; border-radius:12px; padding:16px; margin-top:16px;}
+  .kpi-grid {display:grid; grid-template-columns: repeat(auto-fit, minmax(220px,1fr)); gap:12px;}
+  .kpi {background:#1b2035; border:1px solid #262b3f; border-radius:10px; padding:14px; text-align:center;}
+  .kpi h3 {margin:0; color:#9aa4b2; font-size:13px;}
+  .kpi p {margin:8px 0 0; font-size:24px; font-weight:bold; color:#6aa7ff;}
+  .row {display:flex; gap:8px; flex-wrap:wrap; align-items:center;}
+  .chip {padding:8px 10px; background:#101425; border:1px solid #262b3f; color:#e6eaf2; border-radius:10px; cursor:pointer;}
+  .chip.active {outline:2px solid #6aa7ff;}
+  .small {font-size:12px; color:#9aa4b2;}
+  select {background:#101425; color:#e6eaf2; border:1px solid #262b3f; border-radius:10px; padding:8px 10px;}
+  .btn {padding:8px 12px; background:#101425; border:1px dashed #262b3f; color:#e6eaf2; border-radius:10px; cursor:pointer;}
+  table {width:100%; border-collapse:collapse; margin-top:10px;}
+  th, td {border:1px solid #262b3f; padding:8px; text-align:center;}
+  th {background:#1e243a; color:#9aa4b2;}
+  canvas {width:100%; height:360px;}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>📊 Execução (dias úteis) — Semanas do mês</h1>
+
+  <div class="card">
+    <div class="row">
+      <label>Mês: 
+        <select id="monthSel"><option>Carregando...</option></select>
+      </label>
+      <button class="btn" id="exportPNG1">Exportar gráfico Minutos (PNG)</button>
+      <button class="btn" id="exportPNG2">Exportar gráfico Unidades (PNG)</button>
+      <button class="btn" id="exportCSV">Exportar tabela (CSV)</button>
+    </div>
+    <div class="row" style="margin-top:10px;"><strong>Período (semana do mês):</strong>
+      <button class="chip active" data-per="ALL">Todos</button>
+      <span id="periodBtns"></span>
+    </div>
+    <div class="row" style="margin-top:8px;"><strong>Etapa:</strong>
+      <button class="chip active" data-stage="ALL">Todas</button>
+      <span id="stageBtns"></span>
+    </div>
+    <div class="small" style="margin-top:6px;">* Foco em execução real (dias úteis). Mostra 1ª a 5ª semana mesmo sem registro (zerado).</div>
+  </div>
+
+  <div class="kpi-grid" id="kpis"></div>
+
+  <div class="card">
+    <h2>Minutos usados por etapa</h2>
+    <canvas id="minChart"></canvas>
+  </div>
+  <div class="card">
+    <h2>Unidades por etapa</h2>
+    <canvas id="unitChart"></canvas>
+  </div>
+
+  <div class="card">
+    <h2>Tabela (após filtros)</h2>
+    <table id="tbl">
+      <thead><tr><th>Etapa</th><th>Unidades</th><th>Minutos usados</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+/* === CONFIGURE AQUI === */
+const SHEET_ID   = '1PmRFAnVIg3Dfq7FE-6uwd7CJp-zt-UO01F7IiqbqFmg'; // ID da sua planilha
+const SHEET_NAME = 'Historico'; // nome exato da aba
+const CSV_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(SHEET_NAME)}`;
+/* ====================== */
+
+let DATA = null;
+let selPer = 'ALL';
+let selStage = 'ALL';
+let selMonth = 'ALL';
+let minChart, unitChart;
+
+const STAGES = ['Semiacabados','Mecânica','Eletrônica','Final','Embalagem'];
+const MES_ABBR = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
+
+function sum(arr){ return arr.reduce((a,b)=>a+(+b||0),0); }
+function fmt(n, d=0){ return (n===null||n===undefined||isNaN(n)) ? '-' : Number(n).toLocaleString('pt-BR', {maximumFractionDigits:d, minimumFractionDigits:d}); }
+
+function parseDateFlexible(v){
+  if (v instanceof Date && !isNaN(v)) return v;
+  if (typeof v !== 'string') { const d=new Date(v); return isNaN(d)? null:d; }
+  // tenta ISO/US
+  let d = new Date(v);
+  if (!isNaN(d)) return d;
+  // tenta dd/mm/aaaa
+  const m = v.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (m){
+    const dd = +m[1], mm = +m[2]-1, yy = +m[3] < 100 ? 2000 + (+m[3]) : +m[3];
+    d = new Date(yy, mm, dd);
+    if (!isNaN(d)) return d;
+  }
+  return null;
+}
+
+function weekdayMon0(d){ return (d.getDay()+6)%7; } // 0=segunda
+function weekInMonthMonday(d){
+  const wd = weekdayMon0(d);
+  const monday = new Date(d); monday.setDate(d.getDate()-wd);
+  const first = new Date(d.getFullYear(), d.getMonth(), 1);
+  const diffDays = Math.floor((monday - first)/(24*3600*1000));
+  return Math.max(1, Math.floor(diffDays/7)+1); // 1..5
+}
+
+function visiblePeriods() {
+  if (!DATA) return [];
+  if (selMonth==='ALL') return DATA.periods;
+  return DATA.periods.filter(p => DATA.periodMonth[p] === selMonth);
+}
+
+function currentSeries(){
+  const stages = DATA.stages;
+  let units = [], mins = [];
+  if (selPer==='ALL'){
+    if (selMonth==='ALL') {
+      units = DATA.overall.units.slice();
+      mins  = DATA.overall.mins.slice();
+    } else {
+      units = new Array(stages.length).fill(0);
+      mins  = new Array(stages.length).fill(0);
+      for (const per of visiblePeriods()) {
+        const u = DATA.byPeriod.units[per] || new Array(stages.length).fill(0);
+        const m = DATA.byPeriod.mins[per]  || new Array(stages.length).fill(0);
+        units = units.map((v,i)=>v + (u[i]||0));
+        mins  = mins.map((v,i)=>v + (m[i]||0));
+      }
+    }
+  } else {
+    units = (DATA.byPeriod.units[selPer] || new Array(stages.length).fill(0)).slice();
+    mins  = (DATA.byPeriod.mins[selPer]  || new Array(stages.length).fill(0)).slice();
+  }
+  const util = (selPer==='ALL')
+      ? (selMonth==='ALL' ? DATA.util.overall : (function(){ 
+          let arr=[], map=DATA.util.byPeriod;
+          for (const p of visiblePeriods()) if (map[p]!=null) arr.push(map[p]);
+          if (!arr.length) return null;
+          return arr.reduce((a,b)=>a+b,0)/arr.length;
+        })())
+      : (DATA.util.byPeriod[selPer] ?? null);
+
+  if (selStage!=='ALL') {
+    const idx = stages.indexOf(selStage);
+    units = stages.map((_,i)=> i===idx ? units[i] : 0);
+    mins  = stages.map((_,i)=> i===idx ? mins[i]  : 0);
+  }
+  return {stages, units, mins, util};
+}
+
+function buildKPIs(series) {
+  const totalU = sum(series.units);
+  const totalM = sum(series.mins);
+  const util = series.util;
+  document.getElementById('kpis').innerHTML = `
+    <div class="kpi"><h3>Total de Unidades</h3><p>${fmt(totalU,0)}</p></div>
+    <div class="kpi"><h3>Tempo Total Usado (min)</h3><p>${fmt(totalM,0)}</p></div>
+    <div class="kpi"><h3>% Utilização (média)</h3><p>${util!==null? fmt(util,1)+'%':'—'}</p></div>
+  `;
+}
+
+function renderCharts(series) {
+  const stages = series.stages;
+  const ctx1 = document.getElementById('minChart').getContext('2d');
+  if (minChart) minChart.destroy();
+  minChart = new Chart(ctx1, {
+    type: 'bar',
+    data: { labels: stages, datasets: [{ label:'Minutos usados', data: series.mins, backgroundColor:'rgba(106,167,255,0.6)', borderColor:'#6aa7ff', borderWidth:1 }]},
+    options: { responsive:true, plugins:{ legend:{ labels:{ color:'#e6eaf2' }}} }
+  });
+
+  const ctx2 = document.getElementById('unitChart').getContext('2d');
+  if (unitChart) unitChart.destroy();
+  unitChart = new Chart(ctx2, {
+    type: 'bar',
+    data: { labels: stages, datasets: [{ label:'Unidades', data: series.units, backgroundColor:'rgba(155,123,255,0.6)', borderColor:'#9b7bff', borderWidth:1 }]},
+    options: { responsive:true, plugins:{ legend:{ labels:{ color:'#e6eaf2' }}} }
+  });
+}
+
+function renderTable(series) {
+  const tbody = document.querySelector('#tbl tbody');
+  tbody.innerHTML = '';
+  for (let i=0;i<series.stages.length;i++) {
+    if (selStage!=='ALL' && series.stages[i]!==selStage) continue;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${series.stages[i]}</td><td>${fmt(series.units[i],0)}</td><td>${fmt(series.mins[i],0)}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function refreshVisiblePeriodButtons() {
+  const all = document.querySelectorAll('[data-per]');
+  all.forEach(btn=>{
+    const per = btn.getAttribute('data-per');
+    if (per==='ALL') return;
+    const m = btn.getAttribute('data-month');
+    btn.style.display = (selMonth==='ALL' || m===selMonth) ? '' : 'none';
+  });
+}
+
+function exportChartPNG(canvasId, filename) {
+  const canvas = document.getElementById(canvasId);
+  const link = document.createElement('a');
+  link.download = filename;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+}
+
+function exportTableCSV(series) {
+  const rows = [['Etapa','Unidades','Minutos usados']];
+  for (let i=0;i<series.stages.length;i++) {
+    if (selStage!=='ALL' && series.stages[i]!==selStage) continue;
+    rows.push([series.stages[i], String(series.units[i]||0), String(series.mins[i]||0)]);
+  }
+  const csv = rows.map(r=>r.join(',')).join('\n');
+  const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'dados_filtrados.csv'; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url), 1500);
+}
+
+/* ======== CARREGAR DADOS DO SHEETS (CSV) ======== */
+function loadDataFromCSV(){
+  return new Promise((resolve, reject)=>{
+    Papa.parse(CSV_URL, {
+      download: true,
+      header: true,
+      dynamicTyping: false,
+      skipEmptyLines: true,
+      complete: (res)=>{
+        try{
+          const rowsRaw = res.data;
+          // normaliza nomes
+          const mapKey = k => String(k||'').trim();
+          const rows = rowsRaw.map(r=>{
+            const o={}; Object.keys(r).forEach(k=> o[mapKey(k)] = r[k]);
+            return o;
+          });
+
+          // colunas esperadas
+          const colData = 'Data';
+          const colMin  = 'Min usados (total)';
+          const colUtil = '% Utilização';
+          const colSemi = 'Semiacabados (Un)';
+          const colMec  = 'Mecânica (Un)';
+          const colEle  = 'Eletrônica (Un)';
+          const colFin  = 'Final (Un)';
+          const colEmb  = 'Embalagem (Un)';
+
+          // parse & filtro
+          const clean = rows.map(r=>{
+            const d   = parseDateFlexible(r[colData]);
+            const min = Number(String(r[colMin]).replace(',','.'));
+            const ut  = Number(String(r[colUtil]).replace(',','.'));
+            const semi= Number(String(r[colSemi]).replace(',','.'));
+            const mec = Number(String(r[colMec]).replace(',','.'));
+            const ele = Number(String(r[colEle]).replace(',','.'));
+            const fin = Number(String(r[colFin]).replace(',','.'));
+            const emb = Number(String(r[colEmb]).replace(',','.'));
+            return { d, min, ut, semi, mec, ele, fin, emb };
+          })
+          .filter(o => o.d && !isNaN(o.d) && isFinite(o.min))             // precisa ter Data e Min
+          .filter(o => { const g=o.d.getDay(); return g!==0 && g!==6; }); // só dias úteis
+
+          // enrich: período/mes
+          clean.forEach(o=>{
+            const w = weekInMonthMonday(o.d);
+            const ml = `${MES_ABBR[o.d.getMonth()]}/${o.d.getFullYear()}`;
+            o.month_label = ml;
+            o.periodo_label = `${w}ª sem de ${ml}`;
+          });
+
+          // long
+          const long=[];
+          clean.forEach(o=>{
+            [['Semiacabados','semi'],['Mecânica','mec'],['Eletrônica','ele'],['Final','fin'],['Embalagem','emb']].forEach(([nome, key])=>{
+              long.push({
+                Data:o.d, month_label:o.month_label, periodo_label:o.periodo_label,
+                Etapa:nome, Unid: isFinite(o[key])? o[key]:0, Min_dia:o.min, Util_dia:isFinite(o.ut)?o.ut:null
+              });
+            });
+          });
+
+          // soma por dia p/ share
+          const byDay = {};
+          long.forEach(r=>{
+            const k = r.Data.toISOString().slice(0,10);
+            if(!byDay[k]) byDay[k] = {Un_dia:0, Min_dia:r.Min_dia, Util_dia:r.Util_dia};
+            byDay[k].Un_dia += r.Unid;
+          });
+          long.forEach(r=>{
+            const d = byDay[r.Data.toISOString().slice(0,10)];
+            const share = d.Un_dia>0 ? r.Unid/d.Un_dia : 0;
+            r.Min_real = share * (d.Min_dia || 0);
+          });
+
+          // agregações por período x etapa
+          const weekly = {};
+          long.forEach(r=>{
+            const key = r.periodo_label+'||'+r.Etapa;
+            if (!weekly[key]) weekly[key] = {periodo_label:r.periodo_label, month_label:r.month_label, Etapa:r.Etapa, Unidades:0, Min_real:0};
+            weekly[key].Unidades += r.Unid;
+            weekly[key].Min_real += r.Min_real;
+          });
+
+          // util por período (média dos dias com valor)
+          const utilTmp = {};
+          clean.forEach(o=>{
+            const p = o.periodo_label;
+            if(!utilTmp[p]) utilTmp[p]=[];
+            if (isFinite(o.ut)) utilTmp[p].push(o.ut*100);
+          });
+
+          // meses ordenados
+          const months = Array.from(new Set(clean.map(x=>x.month_label)))
+            .sort((a,b)=>{
+              const [ma,ya] = a.split('/'); const [mb,yb] = b.split('/');
+              return new Date(+ya, MES_ABBR.indexOf(ma),1) - new Date(+yb, MES_ABBR.indexOf(mb),1);
+            });
+
+          // todas as semanas (1..5) por mês
+          const allPeriods=[]; const periodMonth={};
+          months.forEach(m=>{
+            for(let w=1; w<=5; w++){
+              const p = `${w}ª sem de ${m}`;
+              allPeriods.push(p);
+              periodMonth[p]=m;
+            }
+          });
+
+          // pivot helpers
+          function toDict(metric){
+            const map={}; // {periodo:{Etapa:valor}}
+            Object.values(weekly).forEach(r=>{
+              if(!map[r.periodo_label]) map[r.periodo_label]={};
+              map[r.periodo_label][r.Etapa]=(map[r.periodo_label][r.Etapa]||0)+(r[metric]||0);
+            });
+            const out={};
+            allPeriods.forEach(p=>{
+              out[p] = STAGES.map(s => Number(((map[p]&&map[p][s])||0).toFixed(2)));
+            });
+            return out;
+          }
+          const per_units = toDict('Unidades');
+          const per_mins  = toDict('Min_real');
+
+          // util por período (ou null)
+          const utilByPeriod = {};
+          allPeriods.forEach(p=>{
+            const arr = utilTmp[p]||[];
+            utilByPeriod[p] = arr.length ? +(arr.reduce((a,b)=>a+b,0)/arr.length).toFixed(2) : null;
+          });
+
+          // overall
+          const overallU = STAGES.map(s=>0), overallM=STAGES.map(s=>0);
+          Object.values(weekly).forEach(r=>{
+            const idx = STAGES.indexOf(r.Etapa);
+            if (idx>=0){ overallU[idx]+=r.Unidades; overallM[idx]+=r.Min_real; }
+          });
+          const overall = {
+            units: overallU.map(v=>+v.toFixed(2)),
+            mins:  overallM.map(v=>+v.toFixed(2))
+          };
+
+          // util overall
+          const utilArr = clean.map(x=>x.ut).filter(x=>isFinite(x));
+          const utilOverall = utilArr.length ? +( (utilArr.reduce((a,b)=>a+b,0)/utilArr.length)*100 ).toFixed(2) : null;
+
+          resolve({
+            overall, byPeriod: {units: per_units, mins: per_mins},
+            util: {overall: utilOverall, byPeriod: utilByPeriod},
+            periods: allPeriods, periodMonth, months, stages: STAGES
+          });
+        }catch(err){ reject(err); }
+      },
+      error: (err)=> reject(err)
+    });
+  });
+}
+
+/* ======== UI ======== */
+function populateControls(){
+  // meses
+  const sel = document.getElementById('monthSel');
+  sel.innerHTML = '<option value="ALL" selected>Todos os meses</option>' +
+                  DATA.months.map(m=>`<option value="${m}">${m}</option>`).join('');
+  // períodos
+  document.getElementById('periodBtns').innerHTML =
+    DATA.periods.map(p=>`<button class="chip" data-per="${p}" data-month="${DATA.periodMonth[p]}">${p}</button>`).join('');
+  // etapas
+  document.getElementById('stageBtns').innerHTML =
+    DATA.stages.map(s=>`<button class="chip" data-stage="${s}">${s}</button>`).join('');
+  refreshVisiblePeriodButtons();
+}
+
+/* ======== EVENTOS ======== */
+document.addEventListener('click', (e)=> {
+  const b = e.target.closest('.chip');
+  if (!b) return;
+  if (b.hasAttribute('data-per')) {
+    document.querySelectorAll('[data-per]').forEach(x=>x.classList.remove('active'));
+    b.classList.add('active');
+    selPer = b.getAttribute('data-per');
+  }
+  if (b.hasAttribute('data-stage')) {
+    document.querySelectorAll('[data-stage]').forEach(x=>x.classList.remove('active'));
+    b.classList.add('active');
+    selStage = b.getAttribute('data-stage');
+  }
+  const s = currentSeries();
+  buildKPIs(s); renderCharts(s); renderTable(s);
+});
+
+document.getElementById('monthSel').addEventListener('change', (e)=> {
+  selMonth = e.target.value;
+  selPer = 'ALL';
+  document.querySelectorAll('[data-per]').forEach(x=>x.classList.remove('active'));
+  document.querySelector('[data-per="ALL"]').classList.add('active');
+  refreshVisiblePeriodButtons();
+  const s = currentSeries();
+  buildKPIs(s); renderCharts(s); renderTable(s);
+});
+
+document.getElementById('exportPNG1').addEventListener('click', ()=>exportChartPNG('minChart','minutos_usados.png'));
+document.getElementById('exportPNG2').addEventListener('click', ()=>exportChartPNG('unitChart','unidades.png'));
+document.getElementById('exportCSV').addEventListener('click', ()=>{ const s=currentSeries(); exportTableCSV(s); });
+
+/* ======== BOOTSTRAP ======== */
+(async function init(){
+  try{
+    DATA = await loadDataFromCSV();
+    populateControls();
+    const initial = currentSeries();
+    buildKPIs(initial); renderCharts(initial); renderTable(initial);
+  }catch(err){
+    console.error(err);
+    alert('Erro ao carregar dados da planilha. Verifique se a aba "Historico" está pública e com cabeçalhos corretos.');
+  }
+})();
+</script>
+</body>
+</html>
